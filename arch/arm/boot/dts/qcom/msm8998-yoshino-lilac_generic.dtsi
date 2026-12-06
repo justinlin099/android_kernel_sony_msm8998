@@ -19,6 +19,15 @@
 
 #include "msm8998-yoshino-lilac_common.dtsi"
 
+&sdhc_2 {
+	qcom,pm-qos-irq-type = "affine_irq";
+	qcom,pm-qos-irq-latency = <70 70>;
+	/* Keep the CPU-group vote across short gaps in a burst of SD I/O. */
+	qcom,pm-qos-cpu-groups = <0xff>;
+	qcom,pm-qos-legacy-latency-us = <70 70>;
+	qcom,pm-qos-legacy-delayed-unvote;
+};
+
 /*
  * BOTH NFC controllers are described here, because one kernel image serves both
  * the G8441 (NXP PN553) and the docomo SO-02K / lilac_dcm (Sony CXD224x + ROHM
