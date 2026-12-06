@@ -69,6 +69,9 @@ Optional Properties:
 	  when load is high (performance mode) and the second is for low loads
 	  (power saving mode). These values will be used for cpu group voting for
 	  command-queueing mode or legacy respectively.
+	- qcom,pm-qos-legacy-delayed-unvote: retain the legacy CPU-group vote for
+	  10 ms after the last request, so a closely following request can
+	  reuse it. Requires legacy CPU-group latency settings.
 	- qcom,core_3_0v_support: an optional property that is used to fake
 	  3.0V support for SDIO devices.
 	- qcom,scaling-lower-bus-speed-mode:	specifies the lower bus speed mode to be used

@@ -110,6 +110,7 @@ struct sdhci_msm_pm_qos_data {
 	bool irq_valid;
 	bool cmdq_valid;
 	bool legacy_valid;
+	bool legacy_delayed_unvote;
 };
 
 /*

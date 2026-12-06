@@ -1831,6 +1831,9 @@ static int sdhci_msm_pm_qos_parse_latency(struct device *dev, const char *name,
 static void sdhci_msm_pm_qos_parse(struct device *dev,
 				struct sdhci_msm_pltfm_data *pdata)
 {
+	pdata->pm_qos_data.legacy_delayed_unvote = of_property_read_bool(
+		dev->of_node, "qcom,pm-qos-legacy-delayed-unvote");
+
 	if (sdhci_msm_pm_qos_parse_irq(dev, pdata))
 		dev_notice(dev, "%s: PM QoS voting for IRQ will be disabled\n",
 			__func__);
@@ -4089,6 +4092,9 @@ void sdhci_msm_pm_qos_cpu_vote(struct sdhci_host *host,
 		return;
 
 	cancel_delayed_work_sync(&pm_qos_group->unvote_work);
+	if (msm_host->pdata->pm_qos_data.legacy_delayed_unvote &&
+		pm_qos_group->latency == latency->latency[host->power_policy])
+		return;
 
 	pm_qos_group->latency = latency->latency[host->power_policy];
 	pm_qos_update_request(&pm_qos_group->req, pm_qos_group->latency);
@@ -4194,6 +4200,25 @@ void sdhci_msm_pm_qos_cpu_init(struct sdhci_host *host,
 			__func__, ret);
 }
 
+static void sdhci_msm_pm_qos_cpu_cleanup(struct sdhci_msm_host *msm_host)
+{
+	struct sdhci_msm_pm_qos_group *group = msm_host->pm_qos;
+	int i;
+
+	if (!group || !msm_host->pdata->pm_qos_data.legacy_delayed_unvote)
+		return;
+
+	device_remove_file(&msm_host->pdev->dev, &msm_host->pm_qos_group_enable_attr);
+	device_remove_file(&msm_host->pdev->dev, &msm_host->pm_qos_group_status_attr);
+	for (i = 0; i < msm_host->pdata->pm_qos_data.cpu_group_map.nr_groups; i++) {
+		cancel_delayed_work_sync(&group[i].unvote_work);
+		pm_qos_remove_request(&group[i].req);
+	}
+	kfree(group);
+	msm_host->pm_qos = NULL;
+	msm_host->pm_qos_group_enable = false;
+}
+
 static void sdhci_msm_pre_req(struct sdhci_host *host,
 		struct mmc_request *mmc_req)
 {
@@ -4233,8 +4258,9 @@ static void sdhci_msm_post_req(struct sdhci_host *host,
 
 	sdhci_msm_pm_qos_irq_unvote(host, false);
 
-	if (sdhci_msm_pm_qos_cpu_unvote(host, msm_host->pm_qos_prev_cpu, false))
-			msm_host->pm_qos_prev_cpu = -1;
+	if (sdhci_msm_pm_qos_cpu_unvote(host, msm_host->pm_qos_prev_cpu,
+			msm_host->pdata->pm_qos_data.legacy_delayed_unvote))
+		msm_host->pm_qos_prev_cpu = -1;
 }
 
 static void sdhci_msm_init(struct sdhci_host *host)
@@ -5014,6 +5040,7 @@ bus_clk_disable:
 	if (!IS_ERR_OR_NULL(msm_host->bus_clk))
 		clk_disable_unprepare(msm_host->bus_clk);
 pltfm_free:
+	sdhci_msm_pm_qos_cpu_cleanup(msm_host);
 	sdhci_pltfm_free(pdev);
 out_host_free:
 	devm_kfree(&pdev->dev, msm_host);
@@ -5037,6 +5064,7 @@ static int sdhci_msm_remove(struct platform_device *pdev)
 	device_remove_file(&pdev->dev, &msm_host->msm_bus_vote.max_bus_bw);
 	pm_runtime_disable(&pdev->dev);
 	sdhci_remove_host(host, dead);
+	sdhci_msm_pm_qos_cpu_cleanup(msm_host);
 	sdhci_pltfm_free(pdev);
 
 	sdhci_msm_vreg_init(&pdev->dev, msm_host->pdata, false);
