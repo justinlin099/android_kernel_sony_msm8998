@@ -4521,6 +4521,9 @@ void sdhci_remove_host(struct sdhci_host *host, int dead)
 
 	mmc_remove_host(host->mmc);
 
+	if (host->ops->cleanup)
+		host->ops->cleanup(host);
+
 #ifdef SDHCI_USE_LEDS_CLASS
 	if (!(host->quirks2 & SDHCI_QUIRK2_BROKEN_LED_CONTROL))
 		led_classdev_unregister(&host->led);

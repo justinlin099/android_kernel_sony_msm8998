@@ -3913,8 +3913,8 @@ void sdhci_msm_pm_qos_irq_init(struct sdhci_host *host)
 	if (!msm_host->pdata->pm_qos_data.irq_valid)
 		return;
 
-	/* Initialize only once as this gets called per partition */
-	if (msm_host->pm_qos_irq.enabled)
+	/* The sysfs switch can disable voting while the request stays registered. */
+	if (pm_qos_request_active(&msm_host->pm_qos_irq.req))
 		return;
 
 	atomic_set(&msm_host->pm_qos_irq.counter, 0);
@@ -3961,6 +3961,23 @@ void sdhci_msm_pm_qos_irq_init(struct sdhci_host *host)
 	if (ret)
 		pr_err("%s: fail to create pm_qos_irq_status (%d)\n",
 			__func__, ret);
+}
+
+static void sdhci_msm_pm_qos_irq_cleanup(struct sdhci_host *host)
+{
+	struct sdhci_pltfm_host *pltfm_host = sdhci_priv(host);
+	struct sdhci_msm_host *msm_host = pltfm_host->priv;
+	struct device *dev = &msm_host->pdev->dev;
+	struct sdhci_msm_pm_qos_irq *irq = &msm_host->pm_qos_irq;
+
+	if (!pm_qos_request_active(&irq->req))
+		return;
+
+	device_remove_file(dev, &irq->enable_attr);
+	device_remove_file(dev, &irq->status_attr);
+	irq->enabled = false;
+	cancel_delayed_work_sync(&irq->unvote_work);
+	pm_qos_remove_request(&irq->req);
 }
 
 static ssize_t sdhci_msm_pm_qos_group_show(struct device *dev,
@@ -4273,6 +4290,7 @@ static struct sdhci_ops sdhci_msm_ops = {
 	.dereg_temp_callback = sdhci_msm_dereg_temp_callback,
 	.reset_workaround = sdhci_msm_reset_workaround,
 	.init = sdhci_msm_init,
+	.cleanup = sdhci_msm_pm_qos_irq_cleanup,
 	.pre_req = sdhci_msm_pre_req,
 	.post_req = sdhci_msm_post_req,
 	.get_current_limit = sdhci_msm_get_current_limit,
