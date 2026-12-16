@@ -4398,7 +4398,7 @@ int bpf_check(struct bpf_prog **prog, union bpf_attr *attr)
 	if (!env->explored_states)
 		goto skip_full_check;
 
-	env->allow_ptr_leaks = capable(CAP_SYS_ADMIN);
+	env->allow_ptr_leaks = perfmon_capable();
 	env->allow_bounded_loops = env->allow_ptr_leaks;
 
 	ret = check_cfg(env);
@@ -4507,7 +4507,7 @@ int bpf_analyzer(struct bpf_prog *prog, const struct bpf_ext_analyzer_ops *ops,
 	if (ret < 0)
 		goto skip_full_check;
 
-	env->allow_ptr_leaks = capable(CAP_SYS_ADMIN);
+	env->allow_ptr_leaks = perfmon_capable();
 
 	ret = do_check(env);
 
