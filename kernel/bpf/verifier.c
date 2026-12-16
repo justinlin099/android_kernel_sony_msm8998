@@ -1309,6 +1309,13 @@ static int check_func_arg(struct bpf_verifier_env *env, u32 regno,
 		expected_type = PTR_TO_CTX;
 		if (type != expected_type)
 			goto err_type;
+	} else if (arg_type == ARG_PTR_TO_MEM) {
+		expected_type = PTR_TO_STACK;
+		if (type != PTR_TO_STACK && type != PTR_TO_PACKET &&
+		    type != PTR_TO_MAP_VALUE &&
+		    type != PTR_TO_MAP_VALUE_ADJ &&
+		    type != PTR_TO_MAP_VALUE_DIRECT)
+			goto err_type;
 	} else if (arg_type == ARG_PTR_TO_STACK ||
 		   arg_type == ARG_PTR_TO_RAW_STACK ||
 		   arg_type == ARG_PTR_TO_RAW_STACK_OR_RINGBUF) {
@@ -1387,7 +1394,24 @@ static int check_func_arg(struct bpf_verifier_env *env, u32 regno,
 			err = check_ringbuf_access(env, regno - 1, 0, reg->imm);
 		else if (regs[regno - 1].type == PTR_TO_PACKET)
 			err = check_packet_access(env, regno - 1, 0, reg->imm);
-		else
+		else if (regs[regno - 1].type == PTR_TO_MAP_VALUE)
+			err = check_map_access(env, regno - 1, 0, reg->imm);
+		else if (regs[regno - 1].type == PTR_TO_MAP_VALUE_DIRECT)
+			err = check_map_access(env, regno - 1, regs[regno - 1].direct_off,
+					       reg->imm);
+		else if (regs[regno - 1].type == PTR_TO_MAP_VALUE_ADJ) {
+			struct bpf_reg_state *base = &regs[regno - 1];
+			if (reg->imm <= 0 || base->min_value < 0 ||
+			    base->max_value == BPF_REGISTER_MAX_RANGE)
+				err = -EACCES;
+			else {
+				err = check_map_access(env, regno - 1,
+					       base->min_value, reg->imm);
+				if (!err)
+					err = check_map_access(env, regno - 1,
+						       base->max_value, reg->imm);
+			}
+		} else
 			err = check_stack_boundary(env, regno - 1, reg->imm,
 						   zero_size_allowed, meta);
 	}
