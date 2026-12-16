@@ -77,6 +77,8 @@
 #include "ufs.h"
 #include "ufshci.h"
 
+struct keyslot_manager;
+
 #define UFSHCD "ufshcd"
 #define UFSHCD_DRIVER_VERSION "0.3"
 
@@ -792,6 +794,7 @@ struct ufs_hba {
 	u32 ufs_version;
 	struct ufs_hba_variant *var;
 	void *priv;
+	struct keyslot_manager *ksm;
 	unsigned int irq;
 	bool is_irq_enabled;
 
