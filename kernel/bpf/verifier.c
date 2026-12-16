@@ -1958,6 +1958,9 @@ static int evaluate_reg_imm_alu(struct bpf_verifier_env *env,
 	case BPF_ADD:
 		dst_reg->imm = (u64)dst_reg->imm + rhs;
 		break;
+	case BPF_SUB:
+		dst_reg->imm = (u64)dst_reg->imm - rhs;
+		break;
 	case BPF_AND:
 		dst_reg->imm = (u64)dst_reg->imm & rhs;
 		break;
@@ -2928,16 +2931,54 @@ static int check_cond_jmp_op(struct bpf_verifier_env *env,
 	if (jmp32)
 		return check_jmp32_cond(env, insn, insn_idx);
 
-	/* With two known scalars, only the reachable branch needs checking. */
-	if ((opcode == BPF_JEQ || opcode == BPF_JNE) &&
-	    dst_reg->type == CONST_IMM &&
+	/* A constant comparison has only one reachable successor. */
+	if (dst_reg->type == CONST_IMM &&
 	    (BPF_SRC(insn->code) == BPF_K ||
 	     regs[insn->src_reg].type == CONST_IMM)) {
-		s64 rhs = BPF_SRC(insn->code) == BPF_K ?
-			  insn->imm : regs[insn->src_reg].imm;
-		bool equal = dst_reg->imm == rhs;
+		u64 dst = dst_reg->imm;
+		u64 src = BPF_SRC(insn->code) == BPF_K ?
+			(u64)(s64)insn->imm : regs[insn->src_reg].imm;
+		bool taken;
 
-		if (equal == (opcode == BPF_JEQ))
+		switch (opcode) {
+		case BPF_JEQ:
+			taken = dst == src;
+			break;
+		case BPF_JNE:
+			taken = dst != src;
+			break;
+		case BPF_JGT:
+			taken = dst > src;
+			break;
+		case BPF_JGE:
+			taken = dst >= src;
+			break;
+		case BPF_JLT:
+			taken = dst < src;
+			break;
+		case BPF_JLE:
+			taken = dst <= src;
+			break;
+		case BPF_JSGT:
+			taken = (s64)dst > (s64)src;
+			break;
+		case BPF_JSGE:
+			taken = (s64)dst >= (s64)src;
+			break;
+		case BPF_JSLT:
+			taken = (s64)dst < (s64)src;
+			break;
+		case BPF_JSLE:
+			taken = (s64)dst <= (s64)src;
+			break;
+		case BPF_JSET:
+			taken = (dst & src) != 0;
+			break;
+		default:
+			verbose("invalid BPF_JMP opcode %x\n", opcode);
+			return -EINVAL;
+		}
+		if (taken)
 			*insn_idx += insn->off;
 		return 0;
 	}
