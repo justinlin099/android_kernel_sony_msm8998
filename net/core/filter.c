@@ -2691,6 +2691,8 @@ bpf_base_func_proto(enum bpf_func_id func_id)
 		return &bpf_get_socket_uid_proto;
 	case BPF_FUNC_get_current_uid_gid:
 		return &bpf_get_current_uid_gid_proto;
+	case BPF_FUNC_ktime_get_boot_ns:
+		return &bpf_ktime_get_boot_ns_proto;
 	default:
 		return NULL;
 	}
