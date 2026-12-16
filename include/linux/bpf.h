@@ -106,6 +106,7 @@ enum bpf_arg_type {
 	ARG_CONST_RINGBUF_SIZE,	/* constant size of the reservation */
 	ARG_PTR_TO_RINGBUF_BASE,	/* non-null, unadjusted reservation */
 	ARG_PTR_TO_RAW_STACK_OR_RINGBUF,	/* memory initialized by the helper */
+	ARG_PTR_TO_MEM,		/* pointer to stack, packet, or map value memory */
 	ARG_ITER_KERNEL_READ_SRC,
 	ARG_PTR_TO_SEQ_FILE,
 	ARG_ITER_FMT,
@@ -214,6 +215,7 @@ struct bpf_prog_type_list {
 
 struct bpf_prog_aux {
 	atomic_t refcnt;
+	u32 id;
 	u32 used_map_cnt;
 	u32 max_ctx_offset;
 	u32 expected_attach_type;

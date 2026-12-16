@@ -39,6 +39,8 @@
 #include "ufs-qcom-ice.h"
 #include "ufs-qcom-debugfs.h"
 #include <linux/clk/msm-clk.h>
+#include <linux/bio-crypt-ctx.h>
+#include <linux/keyslot-manager.h>
 
 #define MAX_PROP_SIZE		   32
 #define VDDP_REF_CLK_MIN_UV        1200000
@@ -903,15 +905,27 @@ static int ufs_qcom_crypto_req_setup(struct ufs_hba *hba,
 	struct request *req;
 	int ret;
 
+	if (!hba->ksm)
+		return 0;
+
 	if (lrbp->cmd && lrbp->cmd->request)
 		req = lrbp->cmd->request;
 	else
 		return 0;
 
-	/* Use request LBA as the DUN value */
-	if (req->bio)
-		*dun = (req->bio->bi_iter.bi_sector) >>
-				UFS_QCOM_ICE_TR_DATA_UNIT_4_KB;
+#ifdef CONFIG_BLK_INLINE_ENCRYPTION
+	/*
+	 * Modern blk-crypto attaches the keyslot and DUN to the bio before it
+	 * reaches the UFS driver.  Use those directly instead of deriving IVs
+	 * from the physical block address.
+	 */
+	if (req->bio && req->bio->bi_crypt_context &&
+	    bio_crypt_should_process(req)) {
+		struct bio_crypt_ctx *bc = req->bio->bi_crypt_context;
+
+		*dun = bc->bc_dun[0];
+	}
+#endif
 
 	ret = ufs_qcom_ice_req_setup(host, lrbp->cmd, cc_index, enable);
 
@@ -2257,6 +2271,12 @@ static void ufs_qcom_exit(struct ufs_hba *hba)
 {
 	struct ufs_qcom_host *host = ufshcd_get_variant(hba);
 
+#ifdef CONFIG_BLK_INLINE_ENCRYPTION
+	if (hba->ksm) {
+		keyslot_manager_destroy(hba->ksm);
+		hba->ksm = NULL;
+	}
+#endif
 	msm_bus_scale_unregister_client(host->bus_vote.client_handle);
 	ufs_qcom_disable_lane_clks(host);
 	phy_power_off(host->generic_phy);

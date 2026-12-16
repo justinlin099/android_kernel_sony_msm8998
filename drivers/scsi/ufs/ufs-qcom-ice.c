@@ -21,6 +21,8 @@
 #include <linux/blkdev.h>
 #include <linux/spinlock.h>
 #include <crypto/ice.h>
+#include <linux/bio-crypt-ctx.h>
+#include <linux/keyslot-manager.h>
 
 #include "ufs-qcom-ice.h"
 #include "ufs-qcom-debugfs.h"
@@ -205,6 +207,60 @@ static void ufs_qcom_ice_cfg_work(struct work_struct *work)
 
 }
 
+/* Legacy ICE LUT indices 0 and 1 are reserved by TZ for FDE. */
+#define UFS_QCOM_ICE_HW_MIN_KEY_INDEX	2
+#define UFS_QCOM_ICE_HW_MAX_KEY_INDEX	31
+#define UFS_QCOM_ICE_NUM_KEYSLOTS	\
+	(UFS_QCOM_ICE_HW_MAX_KEY_INDEX - UFS_QCOM_ICE_HW_MIN_KEY_INDEX + 1)
+
+#ifdef CONFIG_BLK_INLINE_ENCRYPTION
+static int ufs_qcom_ice_keyslot_program(struct keyslot_manager *ksm,
+					const struct blk_crypto_key *key,
+					unsigned int slot)
+{
+	struct ufs_qcom_host *qcom_host = keyslot_manager_private(ksm);
+	unsigned int hw_index;
+
+	if (!qcom_host->ice.pdev || !qcom_host->ice.vops)
+		return -ENODEV;
+	if (slot >= UFS_QCOM_ICE_NUM_KEYSLOTS)
+		return -EINVAL;
+
+	if (key->crypto_mode != BLK_ENCRYPTION_MODE_AES_256_XTS ||
+	    key->is_hw_wrapped || key->size != 64 ||
+	    key->data_unit_size != 4096)
+		return -EOPNOTSUPP;
+
+	hw_index = slot + UFS_QCOM_ICE_HW_MIN_KEY_INDEX;
+	/*
+	 * The TZ SCM key-load interface takes two 32-byte halves for
+	 * AES-256-XTS.  They are the two halves of fscrypt's raw key.
+	 */
+	return qti_pfk_ice_set_key(hw_index, (u8 *)key->raw,
+				   (u8 *)key->raw + 32, "ufs");
+}
+
+static int ufs_qcom_ice_keyslot_evict(struct keyslot_manager *ksm,
+				      const struct blk_crypto_key *key,
+				      unsigned int slot)
+{
+	struct ufs_qcom_host *qcom_host = keyslot_manager_private(ksm);
+
+	if (!qcom_host->ice.pdev || !qcom_host->ice.vops)
+		return -ENODEV;
+	if (slot >= UFS_QCOM_ICE_NUM_KEYSLOTS)
+		return -EINVAL;
+
+	return qti_pfk_ice_invalidate_key(slot +
+			UFS_QCOM_ICE_HW_MIN_KEY_INDEX, "ufs");
+}
+
+static const struct keyslot_mgmt_ll_ops ufs_qcom_ice_ksm_ops = {
+	.keyslot_program	= ufs_qcom_ice_keyslot_program,
+	.keyslot_evict		= ufs_qcom_ice_keyslot_evict,
+};
+#endif /* CONFIG_BLK_INLINE_ENCRYPTION */
+
 /**
  * ufs_qcom_ice_init() - initializes the ICE-UFS interface and ICE device
  * @qcom_host:	Pointer to a UFS QCom internal host structure.
@@ -240,6 +296,30 @@ int ufs_qcom_ice_init(struct ufs_qcom_host *qcom_host)
 	}
 	INIT_WORK(&qcom_host->ice_cfg_work, ufs_qcom_ice_cfg_work);
 
+#ifdef CONFIG_BLK_INLINE_ENCRYPTION
+	if (!qcom_host->hba->ksm) {
+		unsigned int crypto_modes_supported[BLK_ENCRYPTION_MODE_MAX] = {0};
+
+		/* msm8998 ICE supports AES-256-XTS with 4 KiB data units. */
+		crypto_modes_supported[BLK_ENCRYPTION_MODE_AES_256_XTS] = 4096;
+		qcom_host->hba->ksm = keyslot_manager_create(
+			qcom_host->hba->dev, UFS_QCOM_ICE_NUM_KEYSLOTS,
+			&ufs_qcom_ice_ksm_ops,
+			BLK_CRYPTO_FEATURE_STANDARD_KEYS,
+			crypto_modes_supported, qcom_host);
+		if (!qcom_host->hba->ksm) {
+			dev_err(ufs_dev, "%s: failed to create keyslot manager\n",
+				__func__);
+			err = -ENOMEM;
+			goto out;
+		}
+		keyslot_manager_set_max_dun_bytes(qcom_host->hba->ksm,
+						  sizeof(u64));
+	}
+	if (qcom_host->hba->ksm)
+		keyslot_manager_reprogram_all_keys(qcom_host->hba->ksm);
+#endif
+
 out:
 	return err;
 }
@@ -262,78 +342,31 @@ static inline bool ufs_qcom_is_data_cmd(char cmd_op, bool is_write)
 int ufs_qcom_ice_req_setup(struct ufs_qcom_host *qcom_host,
 		struct scsi_cmnd *cmd, u8 *cc_index, bool *enable)
 {
-	struct ice_data_setting ice_set;
-	char cmd_op = cmd->cmnd[0];
-	int err;
-	unsigned long flags;
+#ifdef CONFIG_BLK_INLINE_ENCRYPTION
+	struct request *req;
+	struct bio_crypt_ctx *bc;
 
-	if (!qcom_host->ice.pdev || !qcom_host->ice.vops) {
-		dev_dbg(qcom_host->hba->dev, "%s: ice device is not enabled\n",
-			__func__);
+	if (!qcom_host->ice.pdev || !qcom_host->ice.vops)
 		return 0;
-	}
+	if (qcom_host->ice.state != UFS_QCOM_ICE_STATE_ACTIVE)
+		return 0;
+	if (!cmd || !cmd->request || !cmd->request->bio)
+		return 0;
 
-	if (qcom_host->ice.vops->config_start) {
-		memset(&ice_set, 0, sizeof(ice_set));
+	req = cmd->request;
+	bc = req->bio->bi_crypt_context;
+	if (!bc || !qcom_host->hba->ksm ||
+	    bc->bc_ksm != qcom_host->hba->ksm)
+		return 0;
+	if (bc->bc_keyslot < 0 ||
+	    bc->bc_keyslot >= UFS_QCOM_ICE_NUM_KEYSLOTS)
+		return -EINVAL;
 
-		spin_lock_irqsave(
-			&qcom_host->ice_work_lock, flags);
-
-		err = qcom_host->ice.vops->config_start(qcom_host->ice.pdev,
-			cmd->request, &ice_set, true);
-		if (err) {
-			/*
-			 * config_start() returns -EAGAIN when a key slot is
-			 * available but still not configured. As configuration
-			 * requires a non-atomic context, this means we should
-			 * call the function again from the worker thread to do
-			 * the configuration. For this request the error will
-			 * propagate so it will be re-queued.
-			 */
-			if (err == -EAGAIN) {
-				dev_dbg(qcom_host->hba->dev,
-					"%s: scheduling task for ice setup\n",
-					__func__);
-
-				if (!qcom_host->work_pending) {
-					qcom_host->req_pending = cmd->request;
-
-					if (!queue_work(ice_workqueue,
-						&qcom_host->ice_cfg_work)) {
-						qcom_host->req_pending = NULL;
-
-						spin_unlock_irqrestore(
-						&qcom_host->ice_work_lock,
-						flags);
-
-						return err;
-					}
-					qcom_host->work_pending = true;
-				}
-
-			} else {
-				if (err != -EBUSY)
-					dev_err(qcom_host->hba->dev,
-						"%s: error in ice_vops->config %d\n",
-						__func__, err);
-			}
-
-			spin_unlock_irqrestore(&qcom_host->ice_work_lock,
-				flags);
-
-			return err;
-		}
-
-		spin_unlock_irqrestore(&qcom_host->ice_work_lock, flags);
-
-		if (ufs_qcom_is_data_cmd(cmd_op, true))
-			*enable = !ice_set.encr_bypass;
-		else if (ufs_qcom_is_data_cmd(cmd_op, false))
-			*enable = !ice_set.decr_bypass;
-
-		if (ice_set.crypto_data.key_index >= 0)
-			*cc_index = (u8)ice_set.crypto_data.key_index;
-	}
+	*enable = true;
+	*cc_index = (u8)(bc->bc_keyslot + UFS_QCOM_ICE_HW_MIN_KEY_INDEX);
+#else
+	*enable = false;
+#endif
 	return 0;
 }
 
@@ -353,20 +386,16 @@ int ufs_qcom_ice_cfg_start(struct ufs_qcom_host *qcom_host,
 		struct scsi_cmnd *cmd)
 {
 	struct device *dev = qcom_host->hba->dev;
-	int err = 0;
-	struct ice_data_setting ice_set;
-	unsigned int slot = 0;
-	sector_t lba = 0;
-	unsigned int ctrl_info_val = 0;
-	unsigned int bypass = 0;
 	struct request *req;
-	char cmd_op;
-	unsigned long flags;
+	struct bio_crypt_ctx *bc = NULL;
+	unsigned int slot;
+	unsigned int ctrl_info_val = 0;
+	unsigned int bypass = UFS_QCOM_ICE_ENABLE_BYPASS;
+	unsigned int key_index = 0;
+	u64 lba = 0;
 
-	if (!qcom_host->ice.pdev || !qcom_host->ice.vops) {
-		dev_dbg(dev, "%s: ice device is not enabled\n", __func__);
-		goto out;
-	}
+	if (!qcom_host->ice.pdev || !qcom_host->ice.vops)
+		return 0;
 
 	if (qcom_host->ice.state != UFS_QCOM_ICE_STATE_ACTIVE) {
 		dev_err(dev, "%s: ice state (%d) is not active\n",
@@ -374,102 +403,37 @@ int ufs_qcom_ice_cfg_start(struct ufs_qcom_host *qcom_host,
 		return -EINVAL;
 	}
 
-	if (qcom_host->hw_ver.major == 0x3) {
-		/* nothing to do here for version 0x3, exit silently */
+	if (qcom_host->hw_ver.major == 0x3)
 		return 0;
-	}
 
+	if (!cmd || !cmd->request)
+		return 0;
 	req = cmd->request;
-	if (req->bio)
-		lba = (req->bio->bi_iter.bi_sector) >>
-			UFS_QCOM_ICE_TR_DATA_UNIT_4_KB;
+	if (!req->bio)
+		goto write_regs;
 
+#ifdef CONFIG_BLK_INLINE_ENCRYPTION
+	bc = req->bio->bi_crypt_context;
+	if (bc && qcom_host->hba->ksm && bc->bc_ksm == qcom_host->hba->ksm &&
+	    bc->bc_keyslot >= 0 &&
+	    bc->bc_keyslot < UFS_QCOM_ICE_NUM_KEYSLOTS) {
+		bypass = UFS_QCOM_ICE_DISABLE_BYPASS;
+		key_index = bc->bc_keyslot + UFS_QCOM_ICE_HW_MIN_KEY_INDEX;
+		lba = bc->bc_dun[0];
+	}
+#endif
+
+write_regs:
 	slot = req->tag;
-	if (slot < 0 || slot > qcom_host->hba->nutrs) {
+	if (slot >= qcom_host->hba->nutrs) {
 		dev_err(dev, "%s: slot (%d) is out of boundaries (0...%d)\n",
-			__func__, slot, qcom_host->hba->nutrs);
+			__func__, slot, qcom_host->hba->nutrs - 1);
 		return -EINVAL;
 	}
 
-
-	memset(&ice_set, 0, sizeof(ice_set));
-	if (qcom_host->ice.vops->config_start) {
-
-		spin_lock_irqsave(
-			&qcom_host->ice_work_lock, flags);
-
-		err = qcom_host->ice.vops->config_start(qcom_host->ice.pdev,
-							req, &ice_set, true);
-		if (err) {
-			/*
-			 * config_start() returns -EAGAIN when a key slot is
-			 * available but still not configured. As configuration
-			 * requires a non-atomic context, this means we should
-			 * call the function again from the worker thread to do
-			 * the configuration. For this request the error will
-			 * propagate so it will be re-queued.
-			 */
-			if (err == -EAGAIN) {
-
-				dev_dbg(qcom_host->hba->dev,
-					"%s: scheduling task for ice setup\n",
-					__func__);
-
-				if (!qcom_host->work_pending) {
-
-					qcom_host->req_pending = cmd->request;
-					if (!queue_work(ice_workqueue,
-						&qcom_host->ice_cfg_work)) {
-						qcom_host->req_pending = NULL;
-
-						spin_unlock_irqrestore(
-						&qcom_host->ice_work_lock,
-						flags);
-
-						return err;
-					}
-					qcom_host->work_pending = true;
-				}
-
-			} else {
-				if (err != -EBUSY)
-					dev_err(qcom_host->hba->dev,
-						"%s: error in ice_vops->config %d\n",
-						__func__, err);
-			}
-
-			spin_unlock_irqrestore(
-				&qcom_host->ice_work_lock, flags);
-
-			return err;
-		}
-
-		spin_unlock_irqrestore(
-			&qcom_host->ice_work_lock, flags);
-	}
-
-	cmd_op = cmd->cmnd[0];
-
-#define UFS_QCOM_DIR_WRITE	true
-#define UFS_QCOM_DIR_READ	false
-	/* if non data command, bypass shall be enabled */
-	if (!ufs_qcom_is_data_cmd(cmd_op, UFS_QCOM_DIR_WRITE) &&
-	    !ufs_qcom_is_data_cmd(cmd_op, UFS_QCOM_DIR_READ))
-		bypass = UFS_QCOM_ICE_ENABLE_BYPASS;
-	/* if writing data command */
-	else if (ufs_qcom_is_data_cmd(cmd_op, UFS_QCOM_DIR_WRITE))
-		bypass = ice_set.encr_bypass ? UFS_QCOM_ICE_ENABLE_BYPASS :
-						UFS_QCOM_ICE_DISABLE_BYPASS;
-	/* if reading data command */
-	else if (ufs_qcom_is_data_cmd(cmd_op, UFS_QCOM_DIR_READ))
-		bypass = ice_set.decr_bypass ? UFS_QCOM_ICE_ENABLE_BYPASS :
-						UFS_QCOM_ICE_DISABLE_BYPASS;
-
-
 	/* Configure ICE index */
 	ctrl_info_val =
-		(ice_set.crypto_data.key_index &
-		 MASK_UFS_QCOM_ICE_CTRL_INFO_KEY_INDEX)
+		(key_index & MASK_UFS_QCOM_ICE_CTRL_INFO_KEY_INDEX)
 		 << OFFSET_UFS_QCOM_ICE_CTRL_INFO_KEY_INDEX;
 
 	/* Configure data unit size of transfer request */
@@ -483,7 +447,7 @@ int ufs_qcom_ice_cfg_start(struct ufs_qcom_host *qcom_host,
 		 << OFFSET_UFS_QCOM_ICE_CTRL_INFO_BYPASS;
 
 	if (qcom_host->hw_ver.major == 0x1) {
-		ufshcd_writel(qcom_host->hba, lba,
+		ufshcd_writel(qcom_host->hba, (u32)lba,
 			     (REG_UFS_QCOM_ICE_CTRL_INFO_1_n + 8 * slot));
 
 		ufshcd_writel(qcom_host->hba, ctrl_info_val,
@@ -506,37 +470,19 @@ int ufs_qcom_ice_cfg_start(struct ufs_qcom_host *qcom_host,
 	 * set get errors
 	 */
 	mb();
-out:
-	return err;
+	return 0;
 }
 
 /**
  * ufs_qcom_ice_cfg_end() - finishes configuring UFS's ICE registers
  *							for an ICE transaction
  * @qcom_host:	Pointer to a UFS QCom internal host structure.
- *				qcom_host, qcom_host->hba and
- *				qcom_host->hba->dev should all
- *				be valid pointers.
- * @cmd:	Pointer to a valid scsi command. cmd->request should also be
- *              a valid pointer.
+ * @req:	Pointer to a valid request.
  *
- * Return: -EINVAL in-case of an error
- *         0 otherwise
+ * Return: 0.
  */
 int ufs_qcom_ice_cfg_end(struct ufs_qcom_host *qcom_host, struct request *req)
 {
-	int err = 0;
-	struct device *dev = qcom_host->hba->dev;
-
-	if (qcom_host->ice.vops->config_end) {
-		err = qcom_host->ice.vops->config_end(req);
-		if (err) {
-			dev_err(dev, "%s: error in ice_vops->config_end %d\n",
-				__func__, err);
-			return err;
-		}
-	}
-
 	return 0;
 }
 
@@ -575,6 +521,10 @@ int ufs_qcom_ice_reset(struct ufs_qcom_host *qcom_host)
 			goto out;
 		}
 	}
+#ifdef CONFIG_BLK_INLINE_ENCRYPTION
+	if (qcom_host->hba->ksm)
+		keyslot_manager_reprogram_all_keys(qcom_host->hba->ksm);
+#endif
 
 	if (qcom_host->ice.state != UFS_QCOM_ICE_STATE_ACTIVE) {
 		dev_err(qcom_host->hba->dev,

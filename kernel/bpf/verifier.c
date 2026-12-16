@@ -1309,6 +1309,13 @@ static int check_func_arg(struct bpf_verifier_env *env, u32 regno,
 		expected_type = PTR_TO_CTX;
 		if (type != expected_type)
 			goto err_type;
+	} else if (arg_type == ARG_PTR_TO_MEM) {
+		expected_type = PTR_TO_STACK;
+		if (type != PTR_TO_STACK && type != PTR_TO_PACKET &&
+		    type != PTR_TO_MAP_VALUE &&
+		    type != PTR_TO_MAP_VALUE_ADJ &&
+		    type != PTR_TO_MAP_VALUE_DIRECT)
+			goto err_type;
 	} else if (arg_type == ARG_PTR_TO_STACK ||
 		   arg_type == ARG_PTR_TO_RAW_STACK ||
 		   arg_type == ARG_PTR_TO_RAW_STACK_OR_RINGBUF) {
@@ -1387,7 +1394,24 @@ static int check_func_arg(struct bpf_verifier_env *env, u32 regno,
 			err = check_ringbuf_access(env, regno - 1, 0, reg->imm);
 		else if (regs[regno - 1].type == PTR_TO_PACKET)
 			err = check_packet_access(env, regno - 1, 0, reg->imm);
-		else
+		else if (regs[regno - 1].type == PTR_TO_MAP_VALUE)
+			err = check_map_access(env, regno - 1, 0, reg->imm);
+		else if (regs[regno - 1].type == PTR_TO_MAP_VALUE_DIRECT)
+			err = check_map_access(env, regno - 1, regs[regno - 1].direct_off,
+					       reg->imm);
+		else if (regs[regno - 1].type == PTR_TO_MAP_VALUE_ADJ) {
+			struct bpf_reg_state *base = &regs[regno - 1];
+			if (reg->imm <= 0 || base->min_value < 0 ||
+			    base->max_value == BPF_REGISTER_MAX_RANGE)
+				err = -EACCES;
+			else {
+				err = check_map_access(env, regno - 1,
+					       base->min_value, reg->imm);
+				if (!err)
+					err = check_map_access(env, regno - 1,
+						       base->max_value, reg->imm);
+			}
+		} else
 			err = check_stack_boundary(env, regno - 1, reg->imm,
 						   zero_size_allowed, meta);
 	}
@@ -1957,6 +1981,9 @@ static int evaluate_reg_imm_alu(struct bpf_verifier_env *env,
 	switch (opcode) {
 	case BPF_ADD:
 		dst_reg->imm = (u64)dst_reg->imm + rhs;
+		break;
+	case BPF_SUB:
+		dst_reg->imm = (u64)dst_reg->imm - rhs;
 		break;
 	case BPF_AND:
 		dst_reg->imm = (u64)dst_reg->imm & rhs;
@@ -2928,16 +2955,54 @@ static int check_cond_jmp_op(struct bpf_verifier_env *env,
 	if (jmp32)
 		return check_jmp32_cond(env, insn, insn_idx);
 
-	/* With two known scalars, only the reachable branch needs checking. */
-	if ((opcode == BPF_JEQ || opcode == BPF_JNE) &&
-	    dst_reg->type == CONST_IMM &&
+	/* A constant comparison has only one reachable successor. */
+	if (dst_reg->type == CONST_IMM &&
 	    (BPF_SRC(insn->code) == BPF_K ||
 	     regs[insn->src_reg].type == CONST_IMM)) {
-		s64 rhs = BPF_SRC(insn->code) == BPF_K ?
-			  insn->imm : regs[insn->src_reg].imm;
-		bool equal = dst_reg->imm == rhs;
+		u64 dst = dst_reg->imm;
+		u64 src = BPF_SRC(insn->code) == BPF_K ?
+			(u64)(s64)insn->imm : regs[insn->src_reg].imm;
+		bool taken;
 
-		if (equal == (opcode == BPF_JEQ))
+		switch (opcode) {
+		case BPF_JEQ:
+			taken = dst == src;
+			break;
+		case BPF_JNE:
+			taken = dst != src;
+			break;
+		case BPF_JGT:
+			taken = dst > src;
+			break;
+		case BPF_JGE:
+			taken = dst >= src;
+			break;
+		case BPF_JLT:
+			taken = dst < src;
+			break;
+		case BPF_JLE:
+			taken = dst <= src;
+			break;
+		case BPF_JSGT:
+			taken = (s64)dst > (s64)src;
+			break;
+		case BPF_JSGE:
+			taken = (s64)dst >= (s64)src;
+			break;
+		case BPF_JSLT:
+			taken = (s64)dst < (s64)src;
+			break;
+		case BPF_JSLE:
+			taken = (s64)dst <= (s64)src;
+			break;
+		case BPF_JSET:
+			taken = (dst & src) != 0;
+			break;
+		default:
+			verbose("invalid BPF_JMP opcode %x\n", opcode);
+			return -EINVAL;
+		}
+		if (taken)
 			*insn_idx += insn->off;
 		return 0;
 	}
@@ -4357,7 +4422,7 @@ int bpf_check(struct bpf_prog **prog, union bpf_attr *attr)
 	if (!env->explored_states)
 		goto skip_full_check;
 
-	env->allow_ptr_leaks = capable(CAP_SYS_ADMIN);
+	env->allow_ptr_leaks = perfmon_capable();
 	env->allow_bounded_loops = env->allow_ptr_leaks;
 
 	ret = check_cfg(env);
@@ -4466,7 +4531,7 @@ int bpf_analyzer(struct bpf_prog *prog, const struct bpf_ext_analyzer_ops *ops,
 	if (ret < 0)
 		goto skip_full_check;
 
-	env->allow_ptr_leaks = capable(CAP_SYS_ADMIN);
+	env->allow_ptr_leaks = perfmon_capable();
 
 	ret = do_check(env);
 

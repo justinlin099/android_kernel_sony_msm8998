@@ -35,6 +35,7 @@ struct sg_io_hdr;
 struct bsg_job;
 struct blkcg_gq;
 struct blk_flush_queue;
+struct keyslot_manager;
 struct pr_ops;
 
 #define BLKDEV_MIN_RQ	4
@@ -424,6 +425,8 @@ struct request_queue {
 	struct blkcg_gq		*root_blkg;
 	struct list_head	blkg_list;
 #endif
+
+	struct keyslot_manager	*ksm;
 
 	struct queue_limits	limits;
 

@@ -76,4 +76,8 @@ struct qcom_ice_variant_ops {
 	void	(*debug)(struct platform_device *);
 };
 
+int qti_pfk_ice_set_key(uint32_t index, uint8_t *key, uint8_t *salt,
+			char *storage_type);
+int qti_pfk_ice_invalidate_key(uint32_t index, char *storage_type);
+
 #endif /* _QCOM_INLINE_CRYPTO_ENGINE_H_ */
